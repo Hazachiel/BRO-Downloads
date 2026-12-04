@@ -1,8 +1,11 @@
 import os
+import shutil
+from pathlib import Path
 from typing import Dict, List, Optional
 from PySide6.QtCore import QObject, Signal, QTimer
 
 from models.download_item import DownloadItem, DownloadStatus
+from core.constants import TEMP_DOWNLOAD_DIR
 from core.settings_manager import SettingsManager
 from core.queue_manager import QueueManager
 from core.download_task import DownloadTask
@@ -22,6 +25,7 @@ class DownloadEngine(QObject):
     task_finished = Signal(DownloadItem)
     task_error = Signal(DownloadItem, str)
     task_needs_url_refresh = Signal(DownloadItem, str)
+    task_needs_attention = Signal(DownloadItem, str)
     global_stats_updated = Signal(float, int, int)  # (total_speed_bytes, active_count, total_count)
 
     _instance: Optional["DownloadEngine"] = None
@@ -74,6 +78,59 @@ class DownloadEngine(QObject):
             item.status = DownloadStatus.PAUSED
             self.task_status_changed.emit(item.id, DownloadStatus.PAUSED)
 
+        self.save_state()
+
+    def adopt_task(self, item: DownloadItem, task: DownloadTask, start_now: bool = True):
+        """
+        Adopta una DownloadTask viva iniciada de forma anticipada (en staging temporal)
+        sin pausar ni interrumpir sus workers activos.
+        """
+        self.register_item(item)
+        task.setParent(self)
+        task.defer_finalize = False
+        self._connect_task_signals(task)
+        self._tasks[item.id] = task
+
+        if task.is_staging_complete():
+            if start_now:
+                task.finalize_to_destination(overwrite=False)
+            else:
+                item.status = DownloadStatus.PAUSED
+                self.task_status_changed.emit(item.id, DownloadStatus.PAUSED)
+        else:
+            if not start_now:
+                task.pause()
+            else:
+                self.task_status_changed.emit(item.id, item.status)
+
+        self.save_state()
+
+    def resolve_attention(
+        self,
+        download_id: str,
+        new_save_path: Optional[str] = None,
+        new_filename: Optional[str] = None,
+        overwrite: bool = False
+    ):
+        """Reintenta finalizar una descarga en estado Atención aplicando los cambios del usuario."""
+        item = self._all_items.get(download_id)
+        if not item:
+            return
+
+        if new_save_path:
+            item.save_path = new_save_path
+        if new_filename:
+            item.filename = new_filename
+            item.has_custom_filename = True
+
+        task = self._tasks.get(download_id)
+        if not task:
+            conns = self.settings_manager.get_connections_for_url(item.url)
+            task = DownloadTask(item, num_connections=conns, parent=self)
+            self._connect_task_signals(task)
+            self._tasks[item.id] = task
+
+        task.finalize_to_destination(overwrite=overwrite)
         self.save_state()
 
     def resume_specific(self, download_ids: List[str]):
@@ -148,16 +205,29 @@ class DownloadEngine(QObject):
         task = self._tasks.pop(download_id, None)
         item = self._all_items.pop(download_id, None)
 
-        if delete_files and item:
-            target_path = os.path.join(item.save_path, item.filename)
-            metadata_path = target_path + ".brodownloads"
+        if item:
+            if delete_files:
+                target_path = os.path.join(item.save_path, item.filename)
+                metadata_path = target_path + ".brodownloads"
+                for path in (target_path, metadata_path):
+                    if os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except Exception as e:
+                            print(f"[DownloadEngine] Error eliminando archivo {path}: {e}")
 
-            for path in (target_path, metadata_path):
-                if os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except Exception as e:
-                        print(f"[DownloadEngine] Error eliminando archivo {path}: {e}")
+            # Limpiar archivo temporal en staging si se borra del disco o si la descarga no estaba completada
+            if delete_files or item.status != DownloadStatus.COMPLETED:
+                if item.staging_path:
+                    for path in (item.staging_path, item.staging_path + ".brodownloads"):
+                        if os.path.exists(path):
+                            try:
+                                os.remove(path)
+                            except Exception as e:
+                                print(f"[DownloadEngine] Error eliminando temporal {path}: {e}")
+                temp_folder = TEMP_DOWNLOAD_DIR / item.id
+                if temp_folder.exists():
+                    shutil.rmtree(temp_folder, ignore_errors=True)
 
         self.save_state()
         self._process_queues()
@@ -230,19 +300,22 @@ class DownloadEngine(QObject):
                 active_items.append(item)
                 server_active_counts[server] = current_server_count + 1
 
+    def _connect_task_signals(self, task: DownloadTask):
+        """Conecta las señales de una DownloadTask al motor."""
+        task.progress_updated.connect(self.task_progress.emit)
+        task.status_changed.connect(self._on_task_status_changed)
+        task.task_finished.connect(self._on_task_finished)
+        task.task_error.connect(self._on_task_error)
+        task.needs_url_refresh.connect(self._on_task_needs_refresh)
+        task.needs_attention.connect(self._on_task_needs_attention)
+
     def _start_task(self, item: DownloadItem):
         """Crea o reutiliza una DownloadTask y la inicia."""
         task = self._tasks.get(item.id)
         if not task:
             conns = self.settings_manager.get_connections_for_url(item.url)
             task = DownloadTask(item, num_connections=conns, parent=self)
-
-            task.progress_updated.connect(self.task_progress.emit)
-            task.status_changed.connect(self._on_task_status_changed)
-            task.task_finished.connect(self._on_task_finished)
-            task.task_error.connect(self._on_task_error)
-            task.needs_url_refresh.connect(self._on_task_needs_refresh)
-
+            self._connect_task_signals(task)
             self._tasks[item.id] = task
 
         task.start()
@@ -273,6 +346,13 @@ class DownloadEngine(QObject):
         item = self._all_items.get(download_id)
         if item:
             self.task_needs_url_refresh.emit(item, reason)
+        self.save_state()
+        self._process_queues()
+
+    def _on_task_needs_attention(self, download_id: str, reason: str):
+        item = self._all_items.get(download_id)
+        if item:
+            self.task_needs_attention.emit(item, reason)
         self.save_state()
         self._process_queues()
 

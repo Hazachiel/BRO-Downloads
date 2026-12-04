@@ -72,7 +72,7 @@ class DownloadFilterProxyModel(QSortFilterProxyModel):
         # 4. Filtro por Estado
         if self._status_filter != "ALL":
             if self._status_filter == "DOWNLOADING":
-                if item.status not in (DownloadStatus.DOWNLOADING, DownloadStatus.CONNECTING):
+                if item.status not in (DownloadStatus.DOWNLOADING, DownloadStatus.CONNECTING, DownloadStatus.FINALIZING):
                     return False
             elif self._status_filter == "COMPLETED":
                 if item.status != DownloadStatus.COMPLETED:

@@ -1,5 +1,7 @@
-from typing import List, Any
+from typing import List, Any, Optional
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPolygonF, QPen, QBrush
+from PySide6.QtCore import QPointF
 from .download_item import DownloadItem, DownloadStatus
 
 
@@ -28,6 +30,35 @@ class DownloadTableModel(QAbstractTableModel):
     def __init__(self, downloads: List[DownloadItem] = None, parent=None):
         super().__init__(parent)
         self._downloads: List[DownloadItem] = downloads or []
+        self._warning_icon: Optional[QIcon] = None
+
+    def _get_warning_icon(self) -> QIcon:
+        """Genera y cachea un ícono de triángulo amarillo clásico de atención."""
+        if self._warning_icon is not None:
+            return self._warning_icon
+
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        triangle = QPolygonF([
+            QPointF(8.0, 1.5),
+            QPointF(14.8, 14.0),
+            QPointF(1.2, 14.0)
+        ])
+        painter.setBrush(QBrush(QColor("#facc15")))
+        painter.setPen(QPen(QColor("#b45309"), 1.2))
+        painter.drawPolygon(triangle)
+
+        # Signo de exclamación oscuro en el centro
+        painter.setPen(QPen(QColor("#1c1917"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(8.0, 5.5), QPointF(8.0, 9.5))
+        painter.drawPoint(QPointF(8.0, 11.8))
+
+        painter.end()
+        self._warning_icon = QIcon(pixmap)
+        return self._warning_icon
 
     def rowCount(self, parent=QModelIndex()) -> int:
         if parent.isValid():
@@ -93,6 +124,19 @@ class DownloadTableModel(QAbstractTableModel):
                 return item.queue_name
             elif col == 7:
                 return item.date_added.strftime("%d/%m/%Y %H:%M")
+
+        # Ícono de estado (triángulo amarillo en columna Estado cuando requiere atención)
+        if role == Qt.ItemDataRole.DecorationRole and col == 2:
+            if item.status == DownloadStatus.NEEDS_ATTENTION:
+                return self._get_warning_icon()
+
+        # Tooltip informativo para errores o estado Atención
+        if role == Qt.ItemDataRole.ToolTipRole and col in (0, 2):
+            if item.status == DownloadStatus.NEEDS_ATTENTION:
+                reason = item.error_message or "Requiere acción del usuario para finalizar."
+                return f"⚠️ Atención: {reason}\nHaz clic para resolver."
+            if item.status == DownloadStatus.ERROR and item.error_message:
+                return f"Error: {item.error_message}"
 
         # Alineación de texto en celdas
         if role == Qt.ItemDataRole.TextAlignmentRole:

@@ -46,6 +46,14 @@ class ProgressBarDelegate(QStyledItemDelegate):
                 grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomLeft())
                 grad.setColorAt(0.0, QColor("#f59e0b"))
                 grad.setColorAt(1.0, QColor("#d97706"))
+            elif item.status == DownloadStatus.NEEDS_ATTENTION:
+                grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomLeft())
+                grad.setColorAt(0.0, QColor("#facc15"))
+                grad.setColorAt(1.0, QColor("#ca8a04"))
+            elif item.status == DownloadStatus.FINALIZING:
+                grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomLeft())
+                grad.setColorAt(0.0, QColor("#06b6d4"))
+                grad.setColorAt(1.0, QColor("#0891b2"))
             elif item.status == DownloadStatus.ERROR:
                 grad = QLinearGradient(fill_rect.topLeft(), fill_rect.bottomLeft())
                 grad.setColorAt(0.0, QColor("#ef4444"))

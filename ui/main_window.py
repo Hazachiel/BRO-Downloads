@@ -1,9 +1,11 @@
 import os
 import uuid
+import shutil
+from pathlib import Path
 from typing import List, Optional
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QSplitter,
-    QStatusBar, QLabel, QMessageBox, QCheckBox
+    QStatusBar, QLabel, QMessageBox, QCheckBox, QApplication
 )
 from PySide6.QtCore import Qt
 
@@ -24,6 +26,8 @@ from ui.dialogs.add_download_dialog import AddDownloadDialog
 from ui.dialogs.options_dialog import OptionsDialog
 from ui.dialogs.scheduler_dialog import SchedulerDialog, RefreshUrlDialog
 from ui.dialogs.shutdown_countdown_dialog import ShutdownCountdownDialog
+from ui.dialogs.attention_dialog import AttentionResolutionDialog
+from core.constants import TEMP_DOWNLOAD_DIR
 from ui.styles import MODERN_STYLE
 
 
@@ -169,6 +173,8 @@ class MainWindow(QMainWindow):
         self.download_table.stop_requested.connect(self._stop_items)
         self.download_table.delete_requested.connect(self._delete_items)
         self.download_table.refresh_url_requested.connect(self._open_refresh_url_dialog)
+        self.download_table.attention_requested.connect(self._open_attention_dialog)
+        self.download_table.clicked.connect(self._on_table_clicked)
         self.download_table.doubleClicked.connect(self._on_table_double_clicked)
 
     def _connect_engine_signals(self):
@@ -178,6 +184,7 @@ class MainWindow(QMainWindow):
         self.engine.task_finished.connect(self._on_engine_task_finished)
         self.engine.task_error.connect(self._on_engine_task_error)
         self.engine.task_needs_url_refresh.connect(self._on_engine_needs_refresh)
+        self.engine.task_needs_attention.connect(self._on_engine_needs_attention)
         self.engine.global_stats_updated.connect(self._on_engine_stats_updated)
 
     # =========================================================================
@@ -214,22 +221,7 @@ class MainWindow(QMainWindow):
         dialog.queue_created.connect(self.sidebar.add_custom_queue)
 
         if dialog.exec():
-            item = dialog.created_item
-            if not item:
-                return
-
-            item = self._handle_duplicate_policy(item)
-            if not item:
-                return
-
-            self.table_model.add_download(item)
-            if getattr(dialog, "speculative_already_completed", False):
-                self.engine.register_item(item)
-                self.engine.task_status_changed.emit(item.id, DownloadStatus.COMPLETED)
-                self.engine.task_finished.emit(item)
-                self.engine.save_state()
-            else:
-                self.engine.add_download(item, start_now=dialog.download_immediately)
+            self._accept_add_dialog(dialog)
 
     # =========================================================================
     # RESPUESTA A SEÑALES DEL ENGINE
@@ -279,6 +271,10 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             self._open_refresh_url_dialog(item)
 
+    def _on_engine_needs_attention(self, item: DownloadItem, reason: str):
+        self.table_model.update_download(item.id)
+        self.status_bar.showMessage(f"⚠️ Atención requerida en '{item.filename}': {reason}", 7000)
+
     def _on_engine_stats_updated(self, total_speed: float, active_count: int, total_count: int):
         speed_str = DownloadItem._format_bytes(int(total_speed))
         self.status_label_total.setText(f"Total: {total_count} descargas ({active_count} activas)")
@@ -294,22 +290,32 @@ class MainWindow(QMainWindow):
         dialog.queue_created.connect(self.sidebar.add_custom_queue)
 
         if dialog.exec():
-            item = dialog.created_item
-            if not item:
-                return
+            self._accept_add_dialog(dialog)
 
-            item = self._handle_duplicate_policy(item)
-            if not item:
-                return
+    def _accept_add_dialog(self, dialog: AddDownloadDialog):
+        """Procesa el resultado de AddDownloadDialog adoptando la tarea viva si existe."""
+        item = dialog.created_item
+        if not item:
+            return
 
-            self.table_model.add_download(item)
-            if getattr(dialog, "speculative_already_completed", False):
-                self.engine.register_item(item)
-                self.engine.task_status_changed.emit(item.id, DownloadStatus.COMPLETED)
-                self.engine.task_finished.emit(item)
-                self.engine.save_state()
-            else:
-                self.engine.add_download(item, start_now=dialog.download_immediately)
+        adopted_task = getattr(dialog, "adopted_task", None)
+        item = self._handle_duplicate_policy(item)
+        if not item:
+            if adopted_task:
+                try:
+                    adopted_task.stop()
+                except Exception:
+                    pass
+                temp_folder = TEMP_DOWNLOAD_DIR / adopted_task.item.id
+                if temp_folder.exists():
+                    shutil.rmtree(temp_folder, ignore_errors=True)
+            return
+
+        self.table_model.add_download(item)
+        if adopted_task:
+            self.engine.adopt_task(item, adopted_task, start_now=dialog.download_immediately)
+        else:
+            self.engine.add_download(item, start_now=dialog.download_immediately)
 
     def _handle_duplicate_policy(self, new_item: DownloadItem) -> Optional[DownloadItem]:
         policy = self.settings_manager.settings.duplicate_action
@@ -411,6 +417,23 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             self.engine.update_download_url(item.id, dialog.new_url)
 
+    def _open_attention_dialog(self, item: DownloadItem):
+        dialog = AttentionResolutionDialog(item, parent=self)
+        if dialog.exec():
+            self.engine.resolve_attention(
+                item.id,
+                new_save_path=dialog.result_save_path,
+                new_filename=dialog.result_filename,
+                overwrite=dialog.overwrite_existing
+            )
+
+    def _on_table_clicked(self, index):
+        if QApplication.keyboardModifiers() != Qt.KeyboardModifier.NoModifier:
+            return
+        item = self.proxy_model.data(index, DownloadTableModel.ITEM_OBJECT_ROLE)
+        if item and item.status == DownloadStatus.NEEDS_ATTENTION:
+            self._open_attention_dialog(item)
+
     def _on_table_double_clicked(self, index):
         item = self.proxy_model.data(index, DownloadTableModel.ITEM_OBJECT_ROLE)
         if not item:
@@ -428,6 +451,8 @@ class MainWindow(QMainWindow):
             self.engine.resume_specific([item.id])
         elif item.status == DownloadStatus.NEEDS_REFRESH:
             self._open_refresh_url_dialog(item)
+        elif item.status == DownloadStatus.NEEDS_ATTENTION:
+            self._open_attention_dialog(item)
 
     # =========================================================================
     # PERSISTENCIA Y CARGA DE DATOS

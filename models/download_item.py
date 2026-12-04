@@ -14,6 +14,8 @@ class DownloadStatus(str, Enum):
     ERROR = "Error"
     CANCELED = "Cancelado"
     NEEDS_REFRESH = "Requiere actualización"   # Cuando el token o cookie expiró
+    FINALIZING = "Finalizando"                 # Moviendo desde carpeta temporal al destino
+    NEEDS_ATTENTION = "Atención"               # Requiere intervención (disco lleno, archivo existente, etc.)
 
 
 class DownloadCategory(str, Enum):
@@ -65,6 +67,7 @@ class DownloadItem:
     cookies: Optional[str] = None       # Cookies de sesión para descargas protegidas
     referer: Optional[str] = None       # Cabecera Referer HTTP
     user_agent: Optional[str] = None    # Cabecera User-Agent del navegador
+    staging_path: Optional[str] = None  # Ruta temporal de descarga (.part) antes de mover al destino final
 
     @property
     def domain(self) -> str:

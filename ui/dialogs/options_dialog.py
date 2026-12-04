@@ -1,4 +1,5 @@
 import os
+import shutil
 import secrets
 from pathlib import Path
 from typing import Dict, List
@@ -14,7 +15,10 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from core.settings_manager import SettingsManager, AppSettings, CategoryRule
 from core.media_tools import get_ffmpeg_path, is_ffmpeg_available, FfmpegDownloaderWorker
-from core.constants import APP_DIR, EXTENSION_DIR
+from core.constants import APP_DIR, EXTENSION_DIR, TEMP_DOWNLOAD_DIR
+from core.download_engine import DownloadEngine
+from models.download_item import DownloadItem, DownloadStatus
+from ui.components.plugins_panel import PluginsPanel
 
 
 class OptionsDialog(QDialog):
@@ -49,12 +53,14 @@ class OptionsDialog(QDialog):
         self.tab_categories = self._create_categories_tab()
         self.tab_downloads = self._create_downloads_tab()
         self.tab_connections = self._create_connections_tab()
+        self.tab_plugins = PluginsPanel(self)
 
         self.tabs.addTab(self.tab_general, "🖥️ General e Integración")
         self.tabs.addTab(self.tab_file_types, "📄 Tipos y Exclusiones")
         self.tabs.addTab(self.tab_categories, "📂 Categorías")
         self.tabs.addTab(self.tab_downloads, "⬇️ Descargas")
         self.tabs.addTab(self.tab_connections, "🌐 Conexiones")
+        self.tabs.addTab(self.tab_plugins, "🧩 Plugins")
 
         main_layout.addWidget(self.tabs)
 
@@ -503,8 +509,90 @@ class OptionsDialog(QDialog):
         grp_dups_layout.addWidget(self.rad_overwrite)
         layout.addWidget(grp_dups)
 
+        # Grupo: Archivos Temporales (Staging)
+        grp_temp = QGroupBox("Archivos Temporales de Descarga")
+        grp_temp_layout = QVBoxLayout(grp_temp)
+
+        h_temp_path = QHBoxLayout()
+        self.txt_temp_dir = QLineEdit(str(TEMP_DOWNLOAD_DIR))
+        self.txt_temp_dir.setReadOnly(True)
+        h_temp_path.addWidget(self.txt_temp_dir, stretch=1)
+
+        btn_open_temp = QPushButton("📂 Abrir carpeta temporal")
+        btn_open_temp.clicked.connect(self._open_temp_folder)
+        h_temp_path.addWidget(btn_open_temp)
+
+        btn_clear_temp = QPushButton("🧹 Borrar archivos temporales")
+        btn_clear_temp.setToolTip("Elimina archivos temporales huérfanos sin afectar descargas activas o pendientes")
+        btn_clear_temp.clicked.connect(self._clear_temp_files)
+        h_temp_path.addWidget(btn_clear_temp)
+        grp_temp_layout.addLayout(h_temp_path)
+
+        self.lbl_temp_info = QLabel()
+        self.lbl_temp_info.setStyleSheet("color: #8c92a4; font-size: 11px;")
+        grp_temp_layout.addWidget(self.lbl_temp_info)
+        self._refresh_temp_info()
+
+        layout.addWidget(grp_temp)
+
         layout.addStretch()
         return widget
+
+    def _refresh_temp_info(self):
+        total_bytes = 0
+        file_count = 0
+        try:
+            if TEMP_DOWNLOAD_DIR.exists():
+                for root, _, files in os.walk(TEMP_DOWNLOAD_DIR):
+                    for f in files:
+                        fp = os.path.join(root, f)
+                        try:
+                            total_bytes += os.path.getsize(fp)
+                            file_count += 1
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+        size_str = DownloadItem._format_bytes(total_bytes)
+        self.lbl_temp_info.setText(f"Espacio usado actualmente: {size_str} ({file_count} archivo(s) temporal(es))")
+
+    def _open_temp_folder(self):
+        TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(TEMP_DOWNLOAD_DIR))
+
+    def _clear_temp_files(self):
+        if not TEMP_DOWNLOAD_DIR.exists():
+            self._refresh_temp_info()
+            return
+
+        # Proteger carpetas de descargas que aún están en progreso, pausadas o en Atención
+        protected_ids = set()
+        engine = DownloadEngine._instance
+        if engine:
+            for item in engine._all_items.values():
+                if item.status != DownloadStatus.COMPLETED and item.staging_path:
+                    protected_ids.add(item.id)
+
+        removed_items = 0
+        skipped_active = 0
+        for entry in list(TEMP_DOWNLOAD_DIR.iterdir()):
+            if entry.name in protected_ids:
+                skipped_active += 1
+                continue
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=False)
+                else:
+                    entry.unlink()
+                removed_items += 1
+            except Exception:
+                pass
+
+        self._refresh_temp_info()
+        msg = f"Se limpiaron {removed_items} elemento(s) temporal(es) huérfano(s)."
+        if skipped_active > 0:
+            msg += f"\nSe conservaron {skipped_active} carpeta(s) pertenecientes a descargas en curso o pendientes."
+        QMessageBox.information(self, "Limpieza de Temporales", msg)
 
     # =========================================================================
     # 5. PESTAÑA: GESTOR DE CONEXIONES Y SERVIDORES

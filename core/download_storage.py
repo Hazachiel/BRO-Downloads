@@ -22,9 +22,9 @@ class DownloadStorage:
         """Persiste la lista completa de DownloadItems en formato JSON."""
         data = []
         for it in items:
-            # Si el usuario cierra la app mientras descargaba o conectaba, guardar como PAUSADO
+            # Si el usuario cierra la app mientras descargaba, conectaba o finalizaba, guardar como PAUSADO
             saved_status = it.status.value
-            if it.status in (DownloadStatus.DOWNLOADING, DownloadStatus.CONNECTING):
+            if it.status in (DownloadStatus.DOWNLOADING, DownloadStatus.CONNECTING, DownloadStatus.FINALIZING):
                 saved_status = DownloadStatus.PAUSED.value
 
             data.append({
@@ -43,7 +43,8 @@ class DownloadStorage:
                 "has_custom_filename": it.has_custom_filename,
                 "cookies": it.cookies,
                 "referer": it.referer,
-                "user_agent": it.user_agent
+                "user_agent": it.user_agent,
+                "staging_path": it.staging_path
             })
 
         try:
@@ -104,12 +105,13 @@ class DownloadStorage:
                     has_custom_filename=d.get("has_custom_filename", False),
                     cookies=d.get("cookies"),
                     referer=d.get("referer"),
-                    user_agent=d.get("user_agent")
+                    user_agent=d.get("user_agent"),
+                    staging_path=d.get("staging_path")
                 )
 
-                # Verificar si el archivo final ya existe completo en el disco
+                # Verificar si el archivo final ya existe completo en el disco (solo si no está pendiente de staging)
                 target_path = os.path.join(item.save_path, item.filename)
-                if item.total_size > 0 and os.path.exists(target_path):
+                if not item.staging_path and item.total_size > 0 and os.path.exists(target_path):
                     try:
                         file_size_on_disk = os.path.getsize(target_path)
                         if file_size_on_disk >= item.total_size:

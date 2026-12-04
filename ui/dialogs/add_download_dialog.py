@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QThread
 from models.download_item import DownloadItem, DownloadStatus, DownloadCategory
 from core.settings_manager import SettingsManager
-from core.download_task import DownloadTask
+from core.download_task import DownloadTask, create_staging_path
 from core.constants import TEMP_DOWNLOAD_DIR
 
 
@@ -144,6 +144,7 @@ class AddDownloadDialog(QDialog):
         self._speculative_item: Optional[DownloadItem] = None
         self._temp_folder: Optional[str] = None
         self.speculative_already_completed: bool = False
+        self.adopted_task: Optional[DownloadTask] = None
 
         self._init_ui()
 
@@ -344,29 +345,36 @@ class AddDownloadDialog(QDialog):
         self.progress_speculative.setVisible(True)
 
         self._temp_id = str(uuid.uuid4())
-        self._temp_folder = os.path.join(str(TEMP_DOWNLOAD_DIR), self._temp_id)
+        self._temp_folder = str(TEMP_DOWNLOAD_DIR / self._temp_id)
         try:
-            os.makedirs(self._temp_folder, exist_ok=True)
+            staging_file = create_staging_path(self._temp_id)
         except Exception as e:
             print(f"[Speculative] No se pudo crear directorio temporal: {e}")
             self._start_probe_only(url)
             return
 
-        initial_name = self.filename_input.text().strip() or "descarga.tmp"
+        initial_name = self.filename_input.text().strip() or "descarga"
         self._speculative_item = DownloadItem(
             id=self._temp_id,
             url=url,
             filename=initial_name,
-            save_path=self._temp_folder,
+            save_path=self._save_path,
             cookies=self._cookies or None,
             referer=self._referer or None,
             user_agent=self._user_agent or None,
-            has_custom_filename=self._user_edited_filename
+            has_custom_filename=self._user_edited_filename,
+            staging_path=staging_file
         )
 
-        self._speculative_task = DownloadTask(self._speculative_item, parent=self)
+        conns = self.settings_manager.get_connections_for_url(url)
+        self._speculative_task = DownloadTask(
+            self._speculative_item,
+            num_connections=conns,
+            defer_finalize=True,
+            parent=self
+        )
         self._speculative_task.progress_updated.connect(self._on_speculative_progress)
-        self._speculative_task.task_finished.connect(self._on_speculative_finished)
+        self._speculative_task.staging_finished.connect(self._on_speculative_finished)
         self._speculative_task.task_error.connect(self._on_speculative_error)
         self._speculative_task.start()
 
@@ -481,7 +489,6 @@ class AddDownloadDialog(QDialog):
 
         final_filename = self.filename_input.text().strip() or "descarga"
         final_save_path = self._save_path
-        os.makedirs(final_save_path, exist_ok=True)
 
         cat_data = self.category_combo.currentData()
         queue_name = self.queue_combo.currentText()
@@ -495,104 +502,40 @@ class AddDownloadDialog(QDialog):
         except ValueError:
             cat_val = category_name
 
-        dest_file = os.path.join(final_save_path, final_filename)
-        dest_meta = dest_file + ".brodownloads"
+        # 1. Si hay descarga anticipada viva (en progreso o ya terminada en staging),
+        #    transferir la tarea intacta al DownloadEngine sin pausar ni mover en caliente.
+        if self._speculative_task and self._speculative_item:
+            try:
+                self._speculative_task.progress_updated.disconnect(self._on_speculative_progress)
+                self._speculative_task.staging_finished.disconnect(self._on_speculative_finished)
+                self._speculative_task.task_error.disconnect(self._on_speculative_error)
+            except Exception:
+                pass
 
-        # 1. Si la descarga anticipada ya se completó al 100%
-        if self._speculative_task and self.speculative_already_completed and self._temp_folder:
-            temp_file = os.path.join(self._temp_folder, self._speculative_item.filename)
-            if not os.path.exists(temp_file):
-                candidates = [f for f in os.listdir(self._temp_folder) if not f.endswith(".brodownloads")]
-                if candidates:
-                    temp_file = os.path.join(self._temp_folder, candidates[0])
+            item = self._speculative_item
+            item.url = url
+            item.filename = final_filename
+            item.save_path = final_save_path
+            item.category = cat_val
+            item.queue_name = queue_name
+            item.has_custom_filename = self._user_edited_filename
 
-            if os.path.exists(temp_file):
-                try:
-                    shutil.move(temp_file, dest_file)
-                except Exception as e:
-                    print(f"[Speculative] Error moviendo archivo completo: {e}")
-
-            shutil.rmtree(self._temp_folder, ignore_errors=True)
-            self._temp_folder = None
-            self._speculative_task = None
-
-            total_size = os.path.getsize(dest_file) if os.path.exists(dest_file) else (self._speculative_item.total_size if self._speculative_item else 0)
-
-            self.created_item = DownloadItem(
-                id=self._speculative_item.id if self._speculative_item else str(uuid.uuid4()),
-                url=url,
-                filename=final_filename,
-                save_path=final_save_path,
-                total_size=total_size,
-                downloaded_size=total_size,
-                speed=0.0,
-                status=DownloadStatus.COMPLETED,
-                category=cat_val,
-                queue_name=queue_name,
-                has_custom_filename=self._user_edited_filename,
-                cookies=self._cookies or None,
-                referer=self._referer or None,
-                user_agent=self._user_agent or None
-            )
-            self.speculative_already_completed = True
+            self.created_item = item
+            self.adopted_task = self._speculative_task
+            self.speculative_already_completed = self._speculative_task.is_staging_complete()
             self.download_immediately = immediate
+
+            # Desacoplar del diálogo para que reject()/closeEvent() no la detengan
+            self._speculative_task = None
+            self._speculative_item = None
+            self._temp_folder = None
+
             self.accept()
             return
 
-        # 2. Si la descarga anticipada está en progreso (parcial)
-        if self._speculative_task and self._temp_folder and os.path.exists(self._temp_folder):
-            self._speculative_task.pause()
-
-            temp_file = os.path.join(self._temp_folder, self._speculative_item.filename)
-            temp_meta = temp_file + ".brodownloads"
-
-            if not os.path.exists(temp_file):
-                candidates = [f for f in os.listdir(self._temp_folder) if not f.endswith(".brodownloads")]
-                if candidates:
-                    temp_file = os.path.join(self._temp_folder, candidates[0])
-                    temp_meta = temp_file + ".brodownloads"
-
-            if os.path.exists(temp_file):
-                try:
-                    shutil.move(temp_file, dest_file)
-                except Exception as e:
-                    print(f"[Speculative] Error moviendo archivo parcial: {e}")
-
-            if os.path.exists(temp_meta):
-                try:
-                    shutil.move(temp_meta, dest_meta)
-                except Exception as e:
-                    print(f"[Speculative] Error moviendo metadatos parciales: {e}")
-
-            shutil.rmtree(self._temp_folder, ignore_errors=True)
-            self._temp_folder = None
-            self._speculative_task = None
-
-            downloaded_size = self._speculative_item.downloaded_size if self._speculative_item else 0
-            total_size = self._speculative_item.total_size if self._speculative_item else 0
-
-            self.created_item = DownloadItem(
-                id=self._speculative_item.id if self._speculative_item else str(uuid.uuid4()),
-                url=url,
-                filename=final_filename,
-                save_path=final_save_path,
-                total_size=total_size,
-                downloaded_size=downloaded_size,
-                status=DownloadStatus.QUEUED if immediate else DownloadStatus.PAUSED,
-                category=cat_val,
-                queue_name=queue_name,
-                has_custom_filename=self._user_edited_filename,
-                cookies=self._cookies or None,
-                referer=self._referer or None,
-                user_agent=self._user_agent or None
-            )
-            self.speculative_already_completed = False
-            self.download_immediately = immediate
-            self.accept()
-            return
-
-        # 3. Descarga normal sin anticipación
+        # 2. Descarga normal sin anticipación
         self._cleanup_speculative_download()
+        self.adopted_task = None
         self.created_item = DownloadItem(
             id=str(uuid.uuid4()),
             url=url,

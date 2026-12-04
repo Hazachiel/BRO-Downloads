@@ -23,6 +23,7 @@ class DownloadTableView(QTableView):
     stop_requested = Signal(list)       # List[DownloadItem]
     delete_requested = Signal(list)     # List[DownloadItem]
     refresh_url_requested = Signal(DownloadItem)  # DownloadItem
+    attention_requested = Signal(DownloadItem)    # DownloadItem
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -201,6 +202,11 @@ class DownloadTableView(QTableView):
         # Operaciones sobre un único elemento
         if len(selected_items) == 1:
             item = selected_items[0]
+
+            if item.status == DownloadStatus.NEEDS_ATTENTION:
+                action_attention = QAction("⚠️ Resolver atención...", self)
+                action_attention.triggered.connect(lambda: self.attention_requested.emit(item))
+                menu.addAction(action_attention)
 
             # Opción: Actualizar dirección de descarga
             action_refresh_url = QAction("🔄 Actualizar dirección de descarga...", self)

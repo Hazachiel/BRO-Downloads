@@ -2,15 +2,117 @@ import os
 import re
 import json
 import time
+import uuid
+import errno
+import shutil
 import requests
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from urllib.parse import unquote, urlparse
 
-from PySide6.QtCore import QObject, Signal, QTimer
+from PySide6.QtCore import QObject, Signal, QTimer, QThread
 from models.download_item import DownloadItem, DownloadStatus
+from core.constants import TEMP_DOWNLOAD_DIR
 from .download_worker import DownloadWorker
 from .stream_worker import StreamDownloadWorker
+
+
+def create_staging_path(item_id: str) -> str:
+    """Genera una ruta temporal con nombre aleatorio dentro de TEMP_DOWNLOAD_DIR/<item_id>/."""
+    folder = TEMP_DOWNLOAD_DIR / item_id
+    folder.mkdir(parents=True, exist_ok=True)
+    return str(folder / f"{uuid.uuid4().hex[:12]}.part")
+
+
+class FinalizeWorker(QThread):
+    """
+    Worker en segundo plano que mueve de forma segura el archivo descargado
+    desde su ubicación temporal (staging) hacia la carpeta y nombre finales.
+    """
+    finished_ok = Signal()
+    attention_needed = Signal(str, str)  # (reason_code, human_message)
+
+    def __init__(self, src_path: str, dest_dir: str, dest_filename: str, overwrite: bool = False, parent=None):
+        super().__init__(parent)
+        self.src_path = src_path
+        self.dest_dir = dest_dir
+        self.dest_filename = dest_filename
+        self.overwrite = overwrite
+
+    def run(self):
+        temp_dest = None
+        try:
+            if not self.src_path or not os.path.exists(self.src_path):
+                self.attention_needed.emit("missing_temp", f"No se encontró el archivo temporal:\n{self.src_path}")
+                return
+
+            os.makedirs(self.dest_dir, exist_ok=True)
+            dest_path = os.path.join(self.dest_dir, self.dest_filename)
+
+            if os.path.abspath(self.src_path) == os.path.abspath(dest_path):
+                self.finished_ok.emit()
+                return
+
+            if os.path.exists(dest_path) and not self.overwrite:
+                self.attention_needed.emit(
+                    "file_exists",
+                    f"El archivo '{self.dest_filename}' ya existe en:\n{self.dest_dir}"
+                )
+                return
+
+            src_size = os.path.getsize(self.src_path)
+            same_drive = (
+                os.path.splitdrive(os.path.abspath(self.src_path))[0].lower()
+                == os.path.splitdrive(os.path.abspath(dest_path))[0].lower()
+            )
+
+            if not same_drive:
+                free_bytes = shutil.disk_usage(self.dest_dir).free
+                if free_bytes < src_size:
+                    self.attention_needed.emit(
+                        "disk_full",
+                        f"Espacio insuficiente en el disco de destino ({self.dest_dir}).\n"
+                        f"Necesario: {DownloadItem._format_bytes(src_size)} | Disponible: {DownloadItem._format_bytes(free_bytes)}"
+                    )
+                    return
+
+                temp_dest = dest_path + f".{uuid.uuid4().hex[:8]}.bropart_move"
+                shutil.copy2(self.src_path, temp_dest)
+                os.replace(temp_dest, dest_path)
+                temp_dest = None
+                try:
+                    os.remove(self.src_path)
+                except OSError:
+                    pass
+            else:
+                os.replace(self.src_path, dest_path)
+
+            # Limpiar carpeta temporal del item si quedó vacía y pertenece a TEMP_DOWNLOAD_DIR
+            src_dir = Path(self.src_path).resolve().parent
+            try:
+                temp_root = TEMP_DOWNLOAD_DIR.resolve()
+                if temp_root in src_dir.parents:
+                    shutil.rmtree(src_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+            self.finished_ok.emit()
+
+        except OSError as e:
+            if temp_dest and os.path.exists(temp_dest):
+                try:
+                    os.remove(temp_dest)
+                except OSError:
+                    pass
+            reason = "disk_full" if e.errno == errno.ENOSPC else "move_error"
+            self.attention_needed.emit(reason, f"No se pudo guardar el archivo en el destino:\n{e}")
+        except Exception as e:
+            if temp_dest and os.path.exists(temp_dest):
+                try:
+                    os.remove(temp_dest)
+                except OSError:
+                    pass
+            self.attention_needed.emit("move_error", f"Error inesperado al mover el archivo:\n{e}")
 
 
 class DownloadTask(QObject):
@@ -24,15 +126,28 @@ class DownloadTask(QObject):
     progress_updated = Signal(DownloadItem)
     status_changed = Signal(str, DownloadStatus)
     task_finished = Signal(str)
+    staging_finished = Signal(str)
     task_error = Signal(str, str)
     needs_url_refresh = Signal(str, str)
+    needs_attention = Signal(str, str)
 
-    def __init__(self, item: DownloadItem, num_connections: int = 8, parent=None):
+    def __init__(self, item: DownloadItem, num_connections: int = 8, defer_finalize: bool = False, parent=None):
         super().__init__(parent)
         self.item = item
         self.num_connections = max(1, num_connections)
+        self.defer_finalize = defer_finalize
+        self._staging_completed = False
+        self._finalize_worker: Optional[FinalizeWorker] = None
 
-        self._target_file_path = os.path.join(self.item.save_path, self.item.filename)
+        if not self._is_stream_download():
+            legacy_target = os.path.join(self.item.save_path, self.item.filename)
+            if not self.item.staging_path and not os.path.exists(legacy_target + ".brodownloads"):
+                try:
+                    self.item.staging_path = create_staging_path(self.item.id)
+                except Exception as e:
+                    print(f"[DownloadTask] No se pudo crear ruta temporal, usando destino directo: {e}")
+
+        self._target_file_path = self.item.staging_path or os.path.join(self.item.save_path, self.item.filename)
         self._metadata_path = self._target_file_path + ".brodownloads"
 
         self._workers: List[DownloadWorker] = []
@@ -73,7 +188,12 @@ class DownloadTask(QObject):
 
     def start(self):
         """Inicia o reanuda la descarga del archivo."""
-        if self.item.status == DownloadStatus.DOWNLOADING:
+        if self.item.status in (DownloadStatus.DOWNLOADING, DownloadStatus.FINALIZING):
+            return
+
+        # Si el archivo temporal ya terminó de descargarse y solo falta moverlo al destino final
+        if self.is_staging_complete():
+            self.finalize_to_destination(overwrite=False)
             return
 
         self.item.status = DownloadStatus.CONNECTING
@@ -242,8 +362,9 @@ class DownloadTask(QObject):
                 real_name = self._extract_filename_from_disposition(disposition)
                 if real_name:
                     self.item.filename = real_name
-                    self._target_file_path = os.path.join(self.item.save_path, self.item.filename)
-                    self._metadata_path = self._target_file_path + ".brodownloads"
+                    if not self.item.staging_path:
+                        self._target_file_path = os.path.join(self.item.save_path, self.item.filename)
+                        self._metadata_path = self._target_file_path + ".brodownloads"
 
             resp.close()
 
@@ -292,7 +413,9 @@ class DownloadTask(QObject):
 
     def _preallocate_target_file(self):
         """Crea la estructura del archivo en disco de forma instantánea."""
-        os.makedirs(self.item.save_path, exist_ok=True)
+        target_dir = os.path.dirname(self._target_file_path)
+        if target_dir:
+            os.makedirs(target_dir, exist_ok=True)
         if self.item.total_size > 0:
             with open(self._target_file_path, "wb") as f:
                 f.seek(self.item.total_size - 1)
@@ -449,13 +572,32 @@ class DownloadTask(QObject):
             self.pause()
             self._handle_error(f"Error en segmento #{segment_id}: {error_msg}")
 
+    def is_staging_complete(self) -> bool:
+        """Indica si el archivo temporal ya fue descargado al 100% y está listo para moverse."""
+        if self._staging_completed:
+            return bool(self.item.staging_path and os.path.exists(self.item.staging_path))
+        if (
+            self.item.staging_path
+            and os.path.exists(self.item.staging_path)
+            and not os.path.exists(self._metadata_path)
+            and self.item.total_size > 0
+            and os.path.getsize(self.item.staging_path) >= self.item.total_size
+        ):
+            self._staging_completed = True
+            return True
+        return False
+
     def _check_all_completed(self):
         all_done = all(seg.get("completed", False) for seg in self._segments)
         if all_done:
             self._progress_timer.stop()
             self._metadata_timer.stop()
 
-            self.item.status = DownloadStatus.COMPLETED
+            # Asegurar que todos los workers hayan cerrado sus handles de archivo antes de mover
+            for worker in self._workers:
+                worker.wait(3000)
+            self._workers.clear()
+
             self.item.speed = 0.0
             self.item.eta_seconds = 0
             if self.item.total_size > 0:
@@ -468,9 +610,66 @@ class DownloadTask(QObject):
                 except Exception:
                     pass
 
-            self.status_changed.emit(self.item.id, DownloadStatus.COMPLETED)
-            self.progress_updated.emit(self.item)
-            self.task_finished.emit(self.item.id)
+            self._staging_completed = True
+
+            if self.defer_finalize:
+                self.progress_updated.emit(self.item)
+                self.staging_finished.emit(self.item.id)
+            else:
+                self.finalize_to_destination(overwrite=False)
+
+    def finalize_to_destination(self, overwrite: bool = False):
+        """Mueve de forma asíncrona el archivo desde staging hacia el destino final."""
+        if self._finalize_worker and self._finalize_worker.isRunning():
+            return
+
+        src_path = self.item.staging_path or self._target_file_path
+        dest_path = os.path.join(self.item.save_path, self.item.filename)
+
+        if not src_path or os.path.abspath(src_path) == os.path.abspath(dest_path):
+            self._on_finalize_ok()
+            return
+
+        self.item.status = DownloadStatus.FINALIZING
+        self.item.speed = 0.0
+        self.item.eta_seconds = 0
+        self.item.error_message = None
+        self.status_changed.emit(self.item.id, DownloadStatus.FINALIZING)
+        self.progress_updated.emit(self.item)
+
+        self._finalize_worker = FinalizeWorker(
+            src_path=src_path,
+            dest_dir=self.item.save_path,
+            dest_filename=self.item.filename,
+            overwrite=overwrite,
+            parent=self
+        )
+        self._finalize_worker.finished_ok.connect(self._on_finalize_ok)
+        self._finalize_worker.attention_needed.connect(self._on_finalize_attention)
+        self._finalize_worker.start()
+
+    def _on_finalize_ok(self):
+        self.item.staging_path = None
+        self.item.status = DownloadStatus.COMPLETED
+        self.item.error_message = None
+        self.item.speed = 0.0
+        self.item.eta_seconds = 0
+        if self.item.total_size > 0:
+            self.item.downloaded_size = self.item.total_size
+
+        self.status_changed.emit(self.item.id, DownloadStatus.COMPLETED)
+        self.progress_updated.emit(self.item)
+        self.task_finished.emit(self.item.id)
+
+    def _on_finalize_attention(self, reason: str, message: str):
+        self.item.status = DownloadStatus.NEEDS_ATTENTION
+        self.item.error_message = message
+        self.item.speed = 0.0
+        self.item.eta_seconds = 0
+
+        self.status_changed.emit(self.item.id, DownloadStatus.NEEDS_ATTENTION)
+        self.progress_updated.emit(self.item)
+        self.needs_attention.emit(self.item.id, message)
 
     def _on_progress_tick(self):
         """Calcula velocidad instantánea media y tiempo estimado restante (ETA)."""
