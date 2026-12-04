@@ -44,7 +44,7 @@
         "bz2",
         "iso"
       ],
-      "default_folder": "~/Downloads/Comprimidos"
+      "default_folder": "~/Downloads/Compressed"
     },
     {
       "name": "Documentos",
@@ -60,7 +60,7 @@
         "txt",
         "epub"
       ],
-      "default_folder": "~/Downloads/Documentos"
+      "default_folder": "~/Downloads/Documents"
     },
     {
       "name": "Música",
@@ -73,7 +73,7 @@
         "ogg",
         "m4a"
       ],
-      "default_folder": "~/Downloads/Música"
+      "default_folder": "~/Downloads/Music"
     },
     {
       "name": "Programas",
@@ -88,7 +88,7 @@
         "appimage",
         "apk"
       ],
-      "default_folder": "~/Downloads/Programas"
+      "default_folder": "~/Downloads/Programs"
     },
     {
       "name": "Video",
@@ -113,7 +113,7 @@
         "webp",
         "gif"
       ],
-      "default_folder": "~/Downloads/Imágenes"
+      "default_folder": "~/Downloads/Images"
     }
   ],
   "notify_on_start": false,
