@@ -132,6 +132,9 @@ class AppSettings:
         "Estado": 110
     })
 
+    # 8. Plugins (lista de IDs de plugins desactivados por el usuario)
+    disabled_plugins: List[str] = field(default_factory=list)
+
 
 class SettingsManager:
     """

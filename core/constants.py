@@ -41,3 +41,6 @@ EXTENSION_DIR: Path = APP_DIR / "extension"
 NATIVE_HOST_DIR: Path = APP_DIR / "native_host"
 MAIN_SCRIPT: Path = APP_DIR / "main.py"
 TEMP_DOWNLOAD_DIR: Path = _detect_temp_dir()
+OFFICIAL_PLUGINS_DIR: Path = APP_DIR / "plugins"
+USER_PLUGINS_DIR: Path = Path.home() / ".brodownloads" / "plugins"
+PLUGIN_CONFIGS_DIR: Path = Path.home() / ".brodownloads" / "plugin_configs"
